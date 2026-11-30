@@ -32,6 +32,17 @@ Add to `~/.gemini/config/mcp_config.json` (or any MCP-compatible client):
 }
 ```
 
+## Examples (Tested on Insta360 `.insv`)
+
+### 1. 360° Sphere Coordinate Overview (`preview_360_sphere`)
+![360 Sphere Overview](examples/sphere_preview.jpg)
+
+### 2. Multi-Angle Rectilinear Grid (`preview_360_grid`)
+![Multi-Angle Grid](examples/angle_grid.jpg)
+
+### 3. Reframed 16:9 Clip (`reframe_360_clip`)
+- Output sample: [`examples/reframed_coastal_720p.mp4`](examples/reframed_coastal_720p.mp4) (`1280×720`, `4.0s`, `yaw=0, pitch=-10, roll=-38, h_fov=105, v_fov=70`)
+
 ## Testing
 
 ```bash

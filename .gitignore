@@ -7,3 +7,4 @@ out/
 *.jpg
 *.mp4
 *.m4a
+!examples/**

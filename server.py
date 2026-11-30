@@ -1,126 +1,36 @@
 #!/usr/bin/env python3
-"""Stdio MCP server for inspecting and reframing 360-degree videos via ffmpeg."""
+"""Stdio MCP server for inspecting, stabilizing, keyframing, and reframing 360-degree videos."""
 
 import json
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 from PIL import Image, ImageDraw
 
-SERVER_INFO = {"name": "video360", "version": "0.1.0"}
+from video360.imu import inspect_imu
+from video360.projections import compute_hv_fov, resolve_projection, v360_projection_name
+from video360.renderer import (
+    _frame_ypr_for_view,
+    probe_video,
+    render_equirect_clip,
+    render_frame,
+    render_keyframe_clip,
+    render_keyframe_preview_sheet,
+    render_reframe_clip,
+)
+
+SERVER_INFO = {"name": "video360", "version": "0.2.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 
-def _find_bin(name: str) -> str:
-    """Resolve binary even when launched from GUI hosts with a minimal PATH."""
-    found = shutil.which(name)
-    if found:
-        return found
-    for candidate in (f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"):
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    raise FileNotFoundError(f"Required executable '{name}' not found in PATH or Homebrew.")
-
-
-FFMPEG = _find_bin("ffmpeg")
-FFPROBE = _find_bin("ffprobe")
-
-
-def _run(cmd: List[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True)
-
-
-def _probe_video(path: str) -> Dict[str, Any]:
-    """Probe video streams and classify projection layout (dual_fisheye vs equirect)."""
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"File not found: {path}")
-    res = _run([
-        FFPROBE, "-v", "quiet", "-print_format", "json",
-        "-show_format", "-show_streams", path,
-    ])
-    if res.returncode != 0:
-        raise RuntimeError(f"ffprobe failed: {res.stderr.strip()}")
-    info = json.loads(res.stdout)
-    v_streams = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
-    a_streams = [s for s in info.get("streams", []) if s.get("codec_type") == "audio"]
-    if not v_streams:
-        raise RuntimeError("No video streams found")
-
-    if len(v_streams) >= 2:
-        layout = "dual_stream_fisheye"
-    else:
-        w = int(v_streams[0].get("width", 0))
-        h = int(v_streams[0].get("height", 1))
-        ratio = w / max(h, 1)
-        if abs(ratio - 2.0) < 0.08:
-            layout = "equirectangular"
-        elif abs(ratio - 1.0) < 0.08:
-            layout = "single_fisheye"
-        else:
-            layout = "stacked_dfisheye" if ratio >= 1.9 else "other"
-
-    return {
-        "path": path,
-        "duration": round(float(info.get("format", {}).get("duration", 0)), 3),
-        "layout": layout,
-        "has_audio": len(a_streams) > 0,
-        "video_streams": [
-            {
-                "index": s["index"],
-                "width": s.get("width"),
-                "height": s.get("height"),
-                "fps": s.get("r_frame_rate"),
-                "codec": s.get("codec_name"),
-            }
-            for s in v_streams
-        ],
-    }
-
-
-def _build_v360_prefix(layout: str, ih_fov: float, iv_fov: float) -> Tuple[str, str]:
-    """Return (input_filter_prefix, v360_input_spec) for supported 360 layouts."""
-    if layout == "dual_stream_fisheye":
-        return "[0:v:0][0:v:1]hstack=inputs=2[stk];[stk]", f"dfisheye:ih_fov={ih_fov}:iv_fov={iv_fov}"
-    if layout == "stacked_dfisheye":
-        return "[0:v:0]", f"dfisheye:ih_fov={ih_fov}:iv_fov={iv_fov}"
-    if layout == "equirectangular":
-        return "[0:v:0]", "e"
-    raise ValueError(
-        f"Unsupported 360 layout '{layout}'. Expected dual_stream_fisheye, stacked_dfisheye, or equirectangular."
-    )
-
-
-def _compose_v360(layout: str, target_filter: str, ih_fov: float, iv_fov: float) -> str:
-    prefix, src_spec = _build_v360_prefix(layout, ih_fov, iv_fov)
-    src_fmt, *src_opts = src_spec.split(":")
-    opt_str = (":" + ":".join(src_opts)) if src_opts else ""
-    return f"{prefix}v360={src_fmt}:{target_filter}{opt_str}[out]"
-
-
-def _render_frame(
-    path: str,
-    timestamp: float,
-    out_jpg: str,
-    target_filter: str,
-    layout: str,
-    ih_fov: float,
-    iv_fov: float,
-) -> None:
-    vf = _compose_v360(layout, target_filter, ih_fov, iv_fov)
-    res = _run([
-        FFMPEG, "-y", "-ss", str(timestamp), "-i", path,
-        "-filter_complex", vf, "-map", "[out]", "-frames:v", "1", out_jpg,
-    ])
-    if res.returncode != 0 or not os.path.exists(out_jpg):
-        raise RuntimeError(f"ffmpeg frame extraction failed: {res.stderr[-400:]}")
-
-
 def tool_probe_360(args: Dict[str, Any]) -> Dict[str, Any]:
-    return _probe_video(args["path"])
+    return probe_video(args["path"], include_imu=True)
+
+
+def tool_inspect_360_imu(args: Dict[str, Any]) -> Dict[str, Any]:
+    return inspect_imu(args["path"], axis_map=args.get("imu_axis_map"))
 
 
 def tool_preview_360_sphere(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -131,10 +41,17 @@ def tool_preview_360_sphere(args: Dict[str, Any]) -> Dict[str, Any]:
     iv_fov = float(args.get("iv_fov", 195.0))
     width = int(args.get("width", 1440))
     height = int(width // 2)
+    stabilization = args.get("stabilization", "horizon_lock")
+    smoothness = float(args.get("smoothness", 0.5))
+    axis_map = args.get("imu_axis_map")
 
-    meta = _probe_video(path)
+    meta = probe_video(path, include_imu=False)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    _render_frame(path, ts, out_path, f"e:w={width}:h={height}", meta["layout"], ih_fov, iv_fov)
+    eff_y, eff_p, eff_r, eff_stab = _frame_ypr_for_view(
+        path, ts, 0.0, 0.0, 0.0, stabilization=stabilization, smoothness=smoothness, axis_map=axis_map
+    )
+    rot_str = f":yaw={eff_y:.3f}:pitch={eff_p:.3f}:roll={eff_r:.3f}" if eff_stab != "off" else ""
+    render_frame(path, ts, out_path, f"e:w={width}:h={height}{rot_str}", meta["layout"], ih_fov, iv_fov)
 
     im = Image.open(out_path).convert("RGB")
     draw = ImageDraw.Draw(im)
@@ -146,8 +63,18 @@ def tool_preview_360_sphere(args: Dict[str, Any]) -> Dict[str, Any]:
         y = int((90 - pitch) / 180.0 * height)
         draw.line([(0, y), (width, y)], fill=(0, 255, 255), width=1)
         draw.text((8, max(0, y - 14)), f"pitch={pitch}", fill=(0, 255, 255))
+    if eff_stab != "off":
+        draw.rectangle([(width - 210, height - 24), (width - 6, height - 6)], fill=(0, 0, 0))
+        draw.text((width - 204, height - 21), f"stab={eff_stab} t={ts:.2f}s", fill=(0, 255, 128))
     im.save(out_path, quality=90)
-    return {"output_path": out_path, "timestamp": ts, "layout": meta["layout"], "width": width, "height": height}
+    return {
+        "output_path": out_path,
+        "timestamp": ts,
+        "layout": meta["layout"],
+        "width": width,
+        "height": height,
+        "stabilization": eff_stab,
+    }
 
 
 def tool_preview_360_grid(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -160,30 +87,52 @@ def tool_preview_360_grid(args: Dict[str, Any]) -> Dict[str, Any]:
         {"yaw": 180, "pitch": 0, "roll": 0},
         {"yaw": -90, "pitch": 0, "roll": 0},
     ])
-    h_fov = float(args.get("h_fov", 105.0))
-    v_fov = float(args.get("v_fov", 70.0))
+    default_proj = resolve_projection(args.get("projection", "linear"))
+    default_fov = args.get("fov")
+    h_fov_arg = args.get("h_fov")
+    v_fov_arg = args.get("v_fov")
     ih_fov = float(args.get("ih_fov", 195.0))
     iv_fov = float(args.get("iv_fov", 195.0))
     tile_w, tile_h = int(args.get("tile_width", 480)), int(args.get("tile_height", 270))
+    stabilization = args.get("stabilization", "horizon_lock")
+    smoothness = float(args.get("smoothness", 0.5))
+    axis_map = args.get("imu_axis_map")
 
-    meta = _probe_video(path)
+    meta = probe_video(path, include_imu=False)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     thumbs: List[Image.Image] = []
+    eff_stab_used = "off"
 
     with tempfile.TemporaryDirectory() as tmpdir:
         for ts in timestamps:
+            ts_f = float(ts)
             for idx, ang in enumerate(angles):
                 yaw = float(ang.get("yaw", 0))
                 pitch = float(ang.get("pitch", 0))
                 roll = float(ang.get("roll", 0))
-                tmp = os.path.join(tmpdir, f"tile_{ts}_{idx}.jpg")
+                proj = resolve_projection(ang.get("projection", default_proj))
+                v360_p = v360_projection_name(proj)
+                ang_fov = ang.get("fov", default_fov)
+                hf, vf_deg = compute_hv_fov(
+                    proj, tile_w, tile_h, fov=ang_fov, h_fov=h_fov_arg, v_fov=v_fov_arg
+                )
+                eff_y, eff_p, eff_r, eff_stab = _frame_ypr_for_view(
+                    path, ts_f, yaw, pitch, roll,
+                    stabilization=stabilization, smoothness=smoothness, axis_map=axis_map,
+                )
+                eff_stab_used = eff_stab
+                tmp = os.path.join(tmpdir, f"tile_{ts_f}_{idx}.jpg")
                 target = (
-                    f"flat:h_fov={h_fov}:v_fov={v_fov}:yaw={yaw}:pitch={pitch}:roll={roll}"
+                    f"{v360_p}:h_fov={hf}:v_fov={vf_deg}"
+                    f":yaw={eff_y:.3f}:pitch={eff_p:.3f}:roll={eff_r:.3f}"
                     f":w={tile_w}:h={tile_h}"
                 )
-                _render_frame(path, float(ts), tmp, target, meta["layout"], ih_fov, iv_fov)
+                render_frame(path, ts_f, tmp, target, meta["layout"], ih_fov, iv_fov)
                 im = Image.open(tmp).convert("RGB")
-                ImageDraw.Draw(im).text((8, 8), f"t={ts}s y={yaw} p={pitch} r={roll}", fill=(255, 255, 0))
+                label = f"t={ts_f}s {proj} fov={hf:.0f} y={yaw:.0f} p={pitch:.0f} r={roll:.0f}"
+                draw = ImageDraw.Draw(im)
+                draw.rectangle([(4, 4), (min(tile_w - 4, 8 + len(label) * 6), 22)], fill=(0, 0, 0))
+                draw.text((8, 7), label, fill=(255, 255, 0))
                 thumbs.append(im)
 
     cols = min(4, max(1, len(thumbs)))
@@ -192,88 +141,120 @@ def tool_preview_360_grid(args: Dict[str, Any]) -> Dict[str, Any]:
     for i, im in enumerate(thumbs):
         sheet.paste(im, ((i % cols) * tile_w, (i // cols) * tile_h))
     sheet.save(out_path, quality=88)
-    return {"output_path": out_path, "tiles": len(thumbs), "layout": meta["layout"]}
-
-
-def tool_reframe_360_clip(args: Dict[str, Any]) -> Dict[str, Any]:
-    path = args["path"]
-    out_path = args["output_path"]
-    start = float(args.get("start", 0.0))
-    duration = args.get("duration")
-    yaw = float(args.get("yaw", 0.0))
-    pitch = float(args.get("pitch", 0.0))
-    roll = float(args.get("roll", 0.0))
-    h_fov = float(args.get("h_fov", 105.0))
-    v_fov = float(args.get("v_fov", 70.0))
-    ih_fov = float(args.get("ih_fov", 195.0))
-    iv_fov = float(args.get("iv_fov", 195.0))
-    width = int(args.get("width", 1920))
-    height = int(args.get("height", 1080))
-    interp = args.get("interp", "lanczos")
-    crf = int(args.get("crf", 16))
-
-    meta = _probe_video(path)
-    target = (
-        f"flat:h_fov={h_fov}:v_fov={v_fov}:yaw={yaw}:pitch={pitch}:roll={roll}"
-        f":w={width}:h={height}:interp={interp}"
-    )
-    vf = _compose_v360(meta["layout"], target, ih_fov, iv_fov)
-
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    cmd = [FFMPEG, "-y", "-ss", str(start)]
-    if duration is not None:
-        cmd.extend(["-t", str(float(duration))])
-    cmd.extend([
-        "-i", path, "-filter_complex", vf, "-map", "[out]", "-map", "0:a?",
-        "-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", out_path,
-    ])
-    res = _run(cmd)
-    if res.returncode != 0:
-        raise RuntimeError(f"ffmpeg reframe failed: {res.stderr[-500:]}")
-    out_meta = _probe_video(out_path)
     return {
         "output_path": out_path,
-        "duration": out_meta["duration"],
-        "width": width,
-        "height": height,
-        "camera": {"yaw": yaw, "pitch": pitch, "roll": roll, "h_fov": h_fov, "v_fov": v_fov},
+        "tiles": len(thumbs),
+        "layout": meta["layout"],
+        "stabilization": eff_stab_used,
     }
 
 
+def tool_reframe_360_clip(args: Dict[str, Any]) -> Dict[str, Any]:
+    return render_reframe_clip(
+        path=args["path"],
+        out_path=args["output_path"],
+        start=float(args.get("start", 0.0)),
+        duration=args.get("duration"),
+        yaw=float(args.get("yaw", 0.0)),
+        pitch=float(args.get("pitch", 0.0)),
+        roll=float(args.get("roll", 0.0)),
+        projection=args.get("projection", "linear"),
+        fov=args.get("fov"),
+        h_fov=args.get("h_fov"),
+        v_fov=args.get("v_fov"),
+        ih_fov=float(args.get("ih_fov", 195.0)),
+        iv_fov=float(args.get("iv_fov", 195.0)),
+        width=int(args.get("width", 1920)),
+        height=int(args.get("height", 1080)),
+        interp=args.get("interp", "lanczos"),
+        crf=int(args.get("crf", 16)),
+        stabilization=args.get("stabilization", "horizon_lock"),
+        smoothness=float(args.get("smoothness", 0.5)),
+        hw_accel=bool(args.get("hw_accel", False)),
+        axis_map=args.get("imu_axis_map"),
+    )
+
+
 def tool_export_360_equirect(args: Dict[str, Any]) -> Dict[str, Any]:
-    path = args["path"]
-    out_path = args["output_path"]
-    start = float(args.get("start", 0.0))
-    duration = args.get("duration")
-    ih_fov = float(args.get("ih_fov", 195.0))
-    iv_fov = float(args.get("iv_fov", 195.0))
-    width = int(args.get("width", 3840))
-    height = int(width // 2)
-    crf = int(args.get("crf", 16))
+    return render_equirect_clip(
+        path=args["path"],
+        out_path=args["output_path"],
+        start=float(args.get("start", 0.0)),
+        duration=args.get("duration"),
+        ih_fov=float(args.get("ih_fov", 195.0)),
+        iv_fov=float(args.get("iv_fov", 195.0)),
+        width=int(args.get("width", 3840)),
+        crf=int(args.get("crf", 16)),
+        stabilization=args.get("stabilization", "horizon_lock"),
+        smoothness=float(args.get("smoothness", 0.5)),
+        hw_accel=bool(args.get("hw_accel", False)),
+        axis_map=args.get("imu_axis_map"),
+    )
 
-    meta = _probe_video(path)
-    vf = _compose_v360(meta["layout"], f"e:w={width}:h={height}:interp=lanczos", ih_fov, iv_fov)
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    cmd = [FFMPEG, "-y", "-ss", str(start)]
-    if duration is not None:
-        cmd.extend(["-t", str(float(duration))])
-    cmd.extend([
-        "-i", path, "-filter_complex", vf, "-map", "[out]", "-map", "0:a?",
-        "-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", out_path,
-    ])
-    res = _run(cmd)
-    if res.returncode != 0:
-        raise RuntimeError(f"ffmpeg equirect export failed: {res.stderr[-500:]}")
-    return {"output_path": out_path, "width": width, "height": height}
+def tool_preview_360_keyframes(args: Dict[str, Any]) -> Dict[str, Any]:
+    return render_keyframe_preview_sheet(
+        path=args["path"],
+        out_path=args["output_path"],
+        keyframes=args["keyframes"],
+        start=float(args.get("start", 0.0)),
+        duration=args.get("duration"),
+        samples=int(args.get("samples", 8)),
+        default_projection=args.get("projection", "linear"),
+        ih_fov=float(args.get("ih_fov", 195.0)),
+        iv_fov=float(args.get("iv_fov", 195.0)),
+        tile_width=int(args.get("tile_width", 480)),
+        tile_height=int(args.get("tile_height", 270)),
+        stabilization=args.get("stabilization", "horizon_lock"),
+        smoothness=float(args.get("smoothness", 0.5)),
+        axis_map=args.get("imu_axis_map"),
+    )
+
+
+def tool_reframe_360_keyframes(args: Dict[str, Any]) -> Dict[str, Any]:
+    return render_keyframe_clip(
+        path=args["path"],
+        out_path=args["output_path"],
+        keyframes=args["keyframes"],
+        start=float(args.get("start", 0.0)),
+        duration=args.get("duration"),
+        default_projection=args.get("projection", "linear"),
+        ih_fov=float(args.get("ih_fov", 195.0)),
+        iv_fov=float(args.get("iv_fov", 195.0)),
+        width=int(args.get("width", 1920)),
+        height=int(args.get("height", 1080)),
+        interp=args.get("interp", "lanczos"),
+        crf=int(args.get("crf", 16)),
+        stabilization=args.get("stabilization", "horizon_lock"),
+        smoothness=float(args.get("smoothness", 0.5)),
+        hw_accel=bool(args.get("hw_accel", False)),
+        axis_map=args.get("imu_axis_map"),
+    )
+
+
+_STAB_ENUM = ["horizon_lock", "direction_lock", "off"]
+_PROJ_ENUM = ["linear", "wide", "fisheye", "tiny_planet"]
+_EASING_ENUM = ["linear", "ease_in", "ease_out", "ease_in_out", "hold"]
+
+_KEYFRAME_ITEM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "time": {"type": "number", "description": "Clip-relative timestamp in seconds (e.g. 0.0, 3.0, 6.0)."},
+        "yaw": {"type": "number", "description": "Horizontal pan in degrees (-180 to 180, default 0)."},
+        "pitch": {"type": "number", "description": "Vertical tilt in degrees (-90 nadir/Tiny Planet to +90 zenith, default 0)."},
+        "roll": {"type": "number", "description": "Camera roll in degrees (default 0)."},
+        "fov": {"type": "number", "description": "Horizontal FOV in degrees (vertical FOV auto-matched to aspect ratio)."},
+        "projection": {"type": "string", "enum": _PROJ_ENUM, "description": "Projection at this keyframe."},
+        "easing": {"type": "string", "enum": _EASING_ENUM, "description": "Easing curve to the next keyframe (default ease_in_out)."},
+    },
+    "required": ["time"],
+}
 
 
 TOOLS = [
     {
         "name": "probe_360",
-        "description": "Inspect a 360 video file (.insv, .lrv, .mp4) and return duration, streams, and detected projection layout.",
+        "description": "Inspect a 360 video file (.insv, .lrv, .mp4) and return duration, fps, streams, projection layout, and embedded .insv IMU summary.",
         "inputSchema": {
             "type": "object",
             "properties": {"path": {"type": "string", "description": "Absolute path to the 360 video file."}},
@@ -282,8 +263,21 @@ TOOLS = [
         "handler": tool_probe_360,
     },
     {
+        "name": "inspect_360_imu",
+        "description": "Deeply inspect embedded Insta360 .insv 1000Hz IMU telemetry (camera model, firmware, sample rate, exposure sync, and horizon tilt/roll statistics).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute path to the .insv file."},
+                "imu_axis_map": {"type": "array", "description": "Optional 3x3 custom IMU-to-sphere rotation matrix."},
+            },
+            "required": ["path"],
+        },
+        "handler": tool_inspect_360_imu,
+    },
+    {
         "name": "preview_360_sphere",
-        "description": "Render an equirectangular 360 overview JPG with yaw/pitch coordinate lines at a timestamp so you can locate subjects.",
+        "description": "Render an equirectangular 360 overview JPG with yaw/pitch coordinate lines at a timestamp. Defaults to IMU horizon_lock when .insv gyro data is present.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -291,6 +285,8 @@ TOOLS = [
                 "output_path": {"type": "string"},
                 "timestamp": {"type": "number", "description": "Seconds into the video (default 2.0)."},
                 "width": {"type": "integer", "description": "Output width in pixels (height is width/2; default 1440)."},
+                "stabilization": {"type": "string", "enum": _STAB_ENUM, "description": "IMU stabilization mode (default horizon_lock)."},
+                "smoothness": {"type": "number", "description": "Heading follow smoothness 0.0-1.0 (default 0.5)."},
                 "ih_fov": {"type": "number", "description": "Input fisheye horizontal FOV (default 195)."},
                 "iv_fov": {"type": "number", "description": "Input fisheye vertical FOV (default 195)."},
             },
@@ -300,7 +296,7 @@ TOOLS = [
     },
     {
         "name": "preview_360_grid",
-        "description": "Render a contact sheet of flat rectilinear previews across timestamps and yaw/pitch/roll angles before rendering video.",
+        "description": "Render a contact sheet of reframed previews across timestamps, angles, and projections (linear/wide/fisheye/tiny_planet) with default IMU horizon_lock.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -315,11 +311,17 @@ TOOLS = [
                             "yaw": {"type": "number"},
                             "pitch": {"type": "number"},
                             "roll": {"type": "number"},
+                            "fov": {"type": "number"},
+                            "projection": {"type": "string", "enum": _PROJ_ENUM},
                         },
                     },
                 },
+                "projection": {"type": "string", "enum": _PROJ_ENUM, "description": "Default projection (default linear)."},
+                "fov": {"type": "number", "description": "Horizontal FOV in degrees (auto-computes vertical FOV for tile aspect ratio)."},
                 "h_fov": {"type": "number"},
                 "v_fov": {"type": "number"},
+                "stabilization": {"type": "string", "enum": _STAB_ENUM, "description": "IMU stabilization mode (default horizon_lock)."},
+                "smoothness": {"type": "number", "description": "Heading follow smoothness 0.0-1.0 (default 0.5)."},
                 "ih_fov": {"type": "number"},
                 "iv_fov": {"type": "number"},
                 "tile_width": {"type": "integer"},
@@ -330,8 +332,32 @@ TOOLS = [
         "handler": tool_preview_360_grid,
     },
     {
+        "name": "preview_360_keyframes",
+        "description": "Sample a keyframe camera trajectory (including Tiny Planet <-> Linear transitions and IMU horizon lock) into a labeled contact sheet before rendering video.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "start": {"type": "number", "description": "Video start timestamp in seconds (default 0)."},
+                "duration": {"type": "number", "description": "Clip duration in seconds (optional; defaults to last keyframe time)."},
+                "samples": {"type": "integer", "description": "Number of preview frames along the timeline (2-16, default 8)."},
+                "keyframes": {"type": "array", "items": _KEYFRAME_ITEM_SCHEMA},
+                "projection": {"type": "string", "enum": _PROJ_ENUM, "description": "Default projection when omitted on a keyframe."},
+                "stabilization": {"type": "string", "enum": _STAB_ENUM, "description": "IMU stabilization mode (default horizon_lock)."},
+                "smoothness": {"type": "number", "description": "Heading follow smoothness 0.0-1.0 (default 0.5)."},
+                "ih_fov": {"type": "number"},
+                "iv_fov": {"type": "number"},
+                "tile_width": {"type": "integer"},
+                "tile_height": {"type": "integer"},
+            },
+            "required": ["path", "output_path", "keyframes"],
+        },
+        "handler": tool_preview_360_keyframes,
+    },
+    {
         "name": "reframe_360_clip",
-        "description": "Reframe a segment of a 360 video into a flat 16:9, 9:16, or 3:4 MP4 clip at a chosen yaw/pitch/roll and FOV.",
+        "description": "Reframe a 360 video segment into a flat/wide/fisheye/tiny_planet MP4 clip with automatic .insv IMU horizon lock (default horizon_lock).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -342,22 +368,53 @@ TOOLS = [
                 "yaw": {"type": "number"},
                 "pitch": {"type": "number"},
                 "roll": {"type": "number"},
-                "h_fov": {"type": "number", "description": "Horizontal output FOV in degrees (default 105)."},
-                "v_fov": {"type": "number", "description": "Vertical output FOV in degrees (default 70)."},
+                "projection": {"type": "string", "enum": _PROJ_ENUM, "description": "Output projection preset (default linear)."},
+                "fov": {"type": "number", "description": "Horizontal FOV in degrees (vertical FOV auto-matched to output aspect ratio)."},
+                "h_fov": {"type": "number", "description": "Explicit horizontal output FOV in degrees."},
+                "v_fov": {"type": "number", "description": "Explicit vertical output FOV in degrees."},
+                "stabilization": {"type": "string", "enum": _STAB_ENUM, "description": "IMU stabilization mode (default horizon_lock)."},
+                "smoothness": {"type": "number", "description": "Heading follow smoothness 0.0-1.0 (default 0.5)."},
                 "ih_fov": {"type": "number"},
                 "iv_fov": {"type": "number"},
                 "width": {"type": "integer", "description": "Output width (default 1920)."},
                 "height": {"type": "integer", "description": "Output height (default 1080)."},
                 "interp": {"type": "string", "description": "v360 interpolation: nearest, linear, cubic, lanczos (default)."},
                 "crf": {"type": "integer", "description": "x264 CRF quality (default 16)."},
+                "hw_accel": {"type": "boolean", "description": "Use macOS VideoToolbox hardware encoding (default false)."},
             },
             "required": ["path", "output_path"],
         },
         "handler": tool_reframe_360_clip,
     },
     {
+        "name": "reframe_360_keyframes",
+        "description": "Render a dynamic keyframed MP4 clip with SLERP camera moves, logarithmic FOV zooms, Tiny Planet <-> Linear projection transitions, and default IMU horizon lock.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "start": {"type": "number", "description": "Video start timestamp in seconds (default 0)."},
+                "duration": {"type": "number", "description": "Clip duration in seconds (defaults to last keyframe time)."},
+                "keyframes": {"type": "array", "items": _KEYFRAME_ITEM_SCHEMA},
+                "projection": {"type": "string", "enum": _PROJ_ENUM, "description": "Default projection when omitted on a keyframe."},
+                "stabilization": {"type": "string", "enum": _STAB_ENUM, "description": "IMU stabilization mode (default horizon_lock)."},
+                "smoothness": {"type": "number", "description": "Heading follow smoothness 0.0-1.0 (default 0.5)."},
+                "ih_fov": {"type": "number"},
+                "iv_fov": {"type": "number"},
+                "width": {"type": "integer", "description": "Output width (default 1920)."},
+                "height": {"type": "integer", "description": "Output height (default 1080)."},
+                "interp": {"type": "string", "description": "v360 interpolation: nearest, linear, cubic, lanczos (default)."},
+                "crf": {"type": "integer", "description": "x264 CRF quality (default 16)."},
+                "hw_accel": {"type": "boolean", "description": "Use macOS VideoToolbox hardware encoding (default false)."},
+            },
+            "required": ["path", "output_path", "keyframes"],
+        },
+        "handler": tool_reframe_360_keyframes,
+    },
+    {
         "name": "export_360_equirect",
-        "description": "Convert a dual-fisheye .insv clip (or range) into a stitched 2:1 equirectangular MP4.",
+        "description": "Convert a dual-fisheye .insv clip (or range) into a stitched 2:1 equirectangular MP4, defaulting to IMU horizon_lock stabilization.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -366,9 +423,12 @@ TOOLS = [
                 "start": {"type": "number"},
                 "duration": {"type": "number"},
                 "width": {"type": "integer", "description": "Equirectangular width (default 3840)."},
+                "stabilization": {"type": "string", "enum": _STAB_ENUM, "description": "IMU stabilization mode (default horizon_lock)."},
+                "smoothness": {"type": "number", "description": "Heading follow smoothness 0.0-1.0 (default 0.5)."},
                 "ih_fov": {"type": "number"},
                 "iv_fov": {"type": "number"},
                 "crf": {"type": "integer"},
+                "hw_accel": {"type": "boolean"},
             },
             "required": ["path", "output_path"],
         },
@@ -408,8 +468,9 @@ def main() -> None:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": SERVER_INFO,
                     "instructions": (
-                        "Use probe_360 first, then preview_360_sphere or preview_360_grid to visually verify "
-                        "yaw/pitch/roll angles before rendering clips with reframe_360_clip."
+                        "Use probe_360 and inspect_360_imu first. Preview framing with preview_360_sphere, "
+                        "preview_360_grid, or preview_360_keyframes before rendering with reframe_360_clip "
+                        "or reframe_360_keyframes. IMU horizon_lock is enabled by default for .insv files."
                     ),
                 },
             })

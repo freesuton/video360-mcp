@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+tmp/
+out/
+*.jpg
+*.mp4
+*.m4a
